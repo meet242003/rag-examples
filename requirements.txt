@@ -1,0 +1,7 @@
+google-generativeai
+chromadb
+python-dotenv
+rich
+pandas
+pathlib
+streamlit
