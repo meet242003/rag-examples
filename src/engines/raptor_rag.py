@@ -2,129 +2,113 @@ import os
 from typing import List, Dict, Any, Union
 from pathlib import Path
 import json
+import numpy as np
+from sklearn.cluster import KMeans
 
-from ..core.base import BaseRAG, RAGResponse, BaseRetrievalModule
-from ..retrievers.vector_retriever import VectorRetriever
+from ..core.base import BaseRAG, RAGResponse
 from ..core.provider import provider
+
+# LlamaIndex Imports
+from llama_index.core import Document, VectorStoreIndex, SummaryIndex
+from llama_index.core.schema import IndexNode
 
 class RAPTOR(BaseRAG):
     """
-    RAPTOR (Recursive Abstractive Processing for Tree-Organized Retrieval).
-    Builds a hierarchical tree of summaries bottom-up.
-    - Level 0: Raw chunks (leaf nodes).
-    - Level 1: Summaries of Level 0 clusters.
-    - Level 2: Summaries of Level 1 clusters (recursively until root).
-    
-    This allows retrieval to capture both granular details AND high-level thematic context.
+    RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval.
+    Clusters documents/chunks at multiple levels and generates summaries for each cluster.
+    Enables retrieval across different levels of abstraction.
     """
     
-    def __init__(self, collection_name: str = "raptor_storage"):
+    def __init__(self, collection_name: str = "raptor_llama"):
         self.provider = provider
-        self.collection = self.provider.get_collection(collection_name)
-        self.retriever = VectorRetriever()
+        self.levels = {} # Level -> List of summaries
+        self.index = None # Final index containing all segments + summaries
         
     @property
     def name(self) -> str:
-        return "RAPTOR (Tree-Summarized) RAG"
-
-    def _get_summary(self, chunks: List[str]) -> str:
-        """Uses LLM to summarize a group of chunks."""
-        combined_text = "\n\n".join(chunks)
-        prompt = f"""
-        Summarize the following document snippets into a concise, high-level overview (2-3 sentences).
-        Focus on the main themes and key facts presented.
-        
-        SNIPPETS:
-        {combined_text[:6000]}
-        
-        SUMMARY:"""
-        try:
-            model = self.provider.get_llm()
-            return model.generate_content(prompt).text.strip()
-        except:
-            return "Summary unavailable."
+        return "RAPTOR (Universal Tree Summaries)"
 
     def ingest(self, file_path_or_dir: str):
         """
-        1. Create raw chunks.
-        2. Group/Cluster chunks (Batches of 5 for this demo).
-        3. Summarize clusters to create Level 1.
-        4. Repeat if needed (simplified to two levels here).
+        1. Load documents and chunk them (Level 0).
+        2. Cluster Level 0 chunks and summarize clusters (Level 1).
+        3. Repeat until we have a root summary.
         """
         path = Path(file_path_or_dir)
         files = list(path.rglob("*.txt")) or list(path.rglob("*.md")) if not path.is_file() else [path]
         
-        all_child_docs = []
+        all_nodes = []
         for f in files:
             with open(f, "r", encoding="utf-8") as file:
                 content = file.read()
-                # Level 0 (Raw Chunks)
-                raw_chunks = [content[i:i+1500] for i in range(0, len(content), 1200)]
-                for idx, chunk in enumerate(raw_chunks):
-                    all_child_docs.append({
-                        "id": f"{f.name}_L0_{idx}",
-                        "content": chunk,
-                        "metadata": {"source": str(f), "level": 0}
-                    })
-                
-                # Level 1 (Summaries)
-                if len(raw_chunks) > 1:
-                    print(f"  > [RAPTOR] Building Level 1 Summaries for {f.name}...")
-                    # Batch chunks into groups of 4 for summarization
-                    for cluster_idx in range(0, len(raw_chunks), 4):
-                        cluster = raw_chunks[cluster_idx : cluster_idx + 4]
-                        summary = self._get_summary(cluster)
-                        all_child_docs.append({
-                            "id": f"{f.name}_L1_{cluster_idx//4}",
-                            "content": f"[SUMMARY OF SECTION]: {summary}",
-                            "metadata": {"source": str(f), "level": 1}
-                        })
+                # Simple fixed-size chunking for base level
+                chunks = [content[i:i+2000] for i in range(0, len(content), 1800)]
+                for idx, chunk in enumerate(chunks):
+                    all_nodes.append(Document(text=chunk, metadata={"source": f.name, "level": 0}))
+
+        current_nodes = all_nodes
+        level = 1
+        max_levels = 3 # To prevent infinite recursion
         
-        # Store everything (raw + summaries) in the same vector space
-        print(f"  > Embedding {len(all_child_docs)} tree nodes (raw + summaries)...")
-        contents = [b["content"] for b in all_child_docs]
-        ids = [b["id"] for b in all_child_docs]
-        metadatas = [b["metadata"] for b in all_child_docs]
-        embeddings = self.provider.get_embeddings(contents)
-        self.collection.add(documents=contents, embeddings=embeddings, metadatas=metadatas, ids=ids)
+        while len(current_nodes) > 3 and level < max_levels:
+            print(f"  > [RAPTOR] Clustering Level {level-1} nodes...")
+            # 1. Get embeddings for current nodes
+            texts = [n.text for n in current_nodes]
+            embeddings = np.array(self.provider.get_embeddings(texts))
+            
+            # 2. Cluster (using simple KMeans for demo)
+            num_clusters = max(1, len(current_nodes) // 5)
+            kmeans = KMeans(n_clusters=num_clusters, random_state=42, n_init=10)
+            clusters = kmeans.fit_predict(embeddings)
+            
+            # 3. Summarize Clusters
+            level_summaries = []
+            for cluster_id in range(num_clusters):
+                cluster_nodes = [current_nodes[i] for i in range(len(current_nodes)) if clusters[i] == cluster_id]
+                cluster_text = "\n\n".join([n.text[:1000] for n in cluster_nodes]) # Sample text
+                
+                print(f"    - Summarizing cluster {cluster_id} for level {level}...")
+                summary_prompt = f"Summarize the following related snippets from a document into a concise overview.\n\nTEXT:\n{cluster_text}\n\nSUMMARY:"
+                summary_text = self.provider.get_llm().generate_content(summary_prompt).text
+                
+                level_summaries.append(Document(
+                    text=summary_text, 
+                    metadata={"source": "Cluster Summary", "level": level, "cluster": cluster_id}
+                ))
+            
+            self.levels[level] = level_summaries
+            all_nodes.extend(level_summaries)
+            current_nodes = level_summaries
+            level += 1
+
+        # 4. Final Vector Index over ALL nodes (leafs + summaries)
+        self.index = VectorStoreIndex.from_documents(all_nodes)
+        print(f"  > [RAPTOR] Engine ready with {len(all_nodes)} total nodes across {level} levels.")
 
     def query(self, prompt: str, history: List[Dict[str, str]] = None) -> RAGResponse:
-        """Standard retrieval across the tree."""
-        # Because summaries and raw chunks are both in the vector store, 
-        # semantic search will naturally find relevant summaries for broad questions 
-        # and granular chunks for specific facts.
-        results = self.retriever.execute([prompt], self.collection, limit=6)
-        
-        context = ""
-        levels_seen = []
-        for i, r in enumerate(results):
-            lvl = r['metadata'].get('level', 0)
-            levels_seen.append(lvl)
-            prefix = "[DETAIL]" if lvl == 0 else "[THEME]"
-            context += f"({prefix}) {r['content']}\n---\n"
+        """
+        Retrieves across levels and generates answer.
+        """
+        if not self.index:
+            return RAGResponse(answer=iter(["Index empty."]), sources=[], retrieved_chunks=[])
 
-        system_prompt = f"""
-        You are a RAPTOR-enhanced AI. You have access to both granular details AND 
-        high-level thematic summaries retrieved from a tree structure.
-        Use this context to answer accurately. 
+        query_engine = self.index.as_query_engine(similarity_top_k=5)
+        response = query_engine.query(prompt)
         
-        CONTEXT:
-        {context}
-        
-        QUESTION: {prompt}
-        
-        ANSWER:"""
-        
-        model = self.provider.get_llm()
-        response_stream = model.generate_content(system_prompt, stream=True)
-        
+        # Determine which levels were retrieved
+        retrieved_levels = []
+        for node in response.source_nodes:
+            retrieved_levels.append(node.metadata.get("level", 0))
+
         def generate():
-            for chunk in response_stream:
-                yield chunk.text
+            yield response.response
 
         return RAGResponse(
             answer=generate(),
-            sources=list(set([r['metadata']['source'] for r in results])),
-            retrieved_chunks=[r['content'] for r in results],
-            metadata={"tree_levels_retrieved": levels_seen}
+            sources=[n.metadata.get("source", "Unknown") for n in response.source_nodes],
+            retrieved_chunks=[n.text for n in response.source_nodes],
+            metadata={
+                "tree_levels_retrieved": list(set(retrieved_levels)),
+                "total_nodes_scanned": len(response.source_nodes)
+            }
         )

@@ -6,122 +6,110 @@ import json
 from ..core.base import BaseRAG, RAGResponse
 from ..core.provider import provider
 
+# PageIndex Import
+from pageindex import PageIndexClient
+
 class VectorlessRAG(BaseRAG):
     """
-    Vectorless RAG (PageIndex / Tree Index).
-    Does NOT use embeddings. Instead, it builds a hierarchical 'Table of Contents' (ToC)
-    of the document during ingestion.
-    At query time, an LLM 'navigates' the ToC to find the relevant section, 
-    then retrieves that content.
+    Vectorless RAG using the 'pageindex' library by VectifyAI.
+    Builds a hierarchical reasoning-based index of documents.
+    At query time, uses LLM reasoning to navigate the document structure
+    without using vector embeddings.
     """
     
-    def __init__(self, collection_name: str = "vectorless_toc"):
+    def __init__(self, workspace: str = "./.pageindex_workspace"):
         self.provider = provider
-        self.toc_path = Path("toc_store.json")
-        self.toc = self._load_toc()
+        # Initialize PageIndex Client
+        # It uses a local workspace for persistence
+        self.client = PageIndexClient(workspace=workspace)
+        self.doc_registry = {} # Filename -> doc_id mapping
         
     @property
     def name(self) -> str:
-        return "Vectorless (Hierarchical) RAG"
-
-    def _load_toc(self) -> Dict[str, Dict[str, str]]:
-        if self.toc_path.exists():
-            with open(self.toc_path, "r") as f:
-                return json.load(f)
-        return {}
-
-    def _save_toc(self):
-        with open(self.toc_path, "w") as f:
-            json.dump(self.toc, f, indent=2)
+        return "Vectorless (PageIndex Library) RAG"
 
     def ingest(self, file_path_or_dir: str):
         """
-        Extract a hierarchical Table of Contents for each document.
-        ToC: { "Section 1": "Content of section 1...", "Section 2": "Content..." }
+        Ingests documents into the PageIndex reasoning engine.
+        Converts text files to a format PageIndex can index if necessary.
         """
         path = Path(file_path_or_dir)
         files = list(path.rglob("*.txt")) or list(path.rglob("*.md")) if not path.is_file() else [path]
         
-        model = self.provider.get_llm()
-        
         for f in files:
-            print(f"  > [VectorlessRAG] Building Table of Contents for {f.name}...")
-            with open(f, "r", encoding="utf-8") as file:
-                content = file.read()
-                
-                # We take the first 8000 chars for ToC extraction in this demo
-                prompt = f"""
-                Analyze the following document and generate a structured Table of Contents.
-                Divide the document into 4-6 major sections with descriptive titles.
-                Return ONLY a JSON dictionary where keys are section titles and values are the text content of that section.
-                
-                TEXT:
-                {content[:8000]}
-                
-                JSON ToC:"""
-                
-                try:
-                    res = model.generate_content(prompt).text.strip()
-                    if res.startswith("```json"): res = res[7:-3].strip()
-                    elif res.startswith("```"): res = res[3:-3].strip()
-                    
-                    self.toc[f.name] = json.loads(res)
-                except Exception as e:
-                    print(f"    ! Error building ToC for {f.name}: {e}")
-        
-        self._save_toc()
-        print(f"  > ToC store updated with {len(self.toc)} documents.")
+            print(f"  > [VectorlessRAG] Library Indexing: {f.name}...")
+            # PageIndex primarily targets structured docs like PDFs. 
+            # For this demo, we can pass the path directly.
+            try:
+                doc_id = self.client.index(str(f))
+                self.doc_registry[f.name] = doc_id
+            except Exception as e:
+                print(f"    ! Error indexing {f.name} with PageIndex: {e}")
+
+        print(f"  > PageIndex library successfully indexed {len(self.doc_registry)} documents.")
 
     def query(self, prompt: str, history: List[Dict[str, str]] = None) -> RAGResponse:
         """
-        Step 1: LLM looks at the ToC (Titles Only) and picks the best sections.
-        Step 2: Retrieve the content and answer.
+        Reasoning-based Retrieval Protocol using PageIndex:
+        1. Retrieve document structure (ToC/Nodes).
+        2. Let the LLM decide which pages/sections to navigate.
+        3. Retrieve page content and generate final response.
         """
         model = self.provider.get_llm()
         
-        # 1. Build a global ToC (just titles)
-        global_toc_titles = {}
-        for doc_name, sections in self.toc.items():
-            global_toc_titles[doc_name] = list(sections.keys())
+        # 1. Gather structures for all indexed docs
+        global_structure = {}
+        for fname, doc_id in self.doc_registry.items():
+            try:
+                struct = self.client.get_document_structure(doc_id)
+                global_structure[fname] = struct
+            except:
+                continue
 
+        # 2. LLM Navigation
         navigation_prompt = f"""
-        You are a Document Navigator. Given a question and a Table of Contents (ToC) 
-        of a library, pick up to 2 sections that most likely contain the answer.
-        Return ONLY a JSON list of section titles.
+        You are a Document Navigator. Based on the Document Structures provided, 
+        identify the specific Document names and Page Numbers that likely contain 
+        the answer to the user's question.
+        Return ONLY a JSON list: [{"doc": "filename.txt", "pages": "1,2"}]
         
         QUESTION: {prompt}
         
-        TABLE OF CONTENTS:
-        {json.dumps(global_toc_titles, indent=2)}
+        DOCUMENT STRUCTURES:
+        {json.dumps(global_structure, indent=2)}
         
         JSON SELECTION:"""
+
+        navigation_log = []
+        retrieved_chunks = []
+        sources = []
 
         try:
             res = model.generate_content(navigation_prompt).text.strip()
             if res.startswith("```json"): res = res[7:-3].strip()
             elif res.startswith("```"): res = res[3:-3].strip()
             
-            selected_titles = json.loads(res)
+            selections = json.loads(res)
+            navigation_log = selections
             
-            # Retrieve the content
-            retrieved_chunks = []
-            sources = []
-            for doc_name, sections in self.toc.items():
-                for title in selected_titles:
-                    if title in sections:
-                        retrieved_chunks.append(f"[{doc_name} — {title}]:\n{sections[title]}")
-                        sources.append(doc_name)
-            
-            context = "\n\n".join(retrieved_chunks) if retrieved_chunks else "No matching sections found in ToC."
+            # 3. Retrieve Page Content
+            for sel in selections:
+                fname = sel.get("doc")
+                pages = sel.get("pages") # PageIndex uses string format like "1,2"
+                
+                if fname in self.doc_registry:
+                    doc_id = self.doc_registry[fname]
+                    content = self.client.get_page_content(doc_id, pages)
+                    retrieved_chunks.append(f"[{fname} - Pages {pages}]:\n{content}")
+                    sources.append(f"{fname} (Pages {pages})")
+                    
         except Exception as e:
-            print(f"  ! Error during navigation: {e}")
-            context = "Error retrieving sections from ToC."
-            selected_titles = []
-            sources = []
+            print(f"  ! PageIndex reasoning error: {e}")
 
-        # 3. Final Answer
+        # 4. Final Answer
+        context = "\n\n".join(retrieved_chunks) if retrieved_chunks else "No relevant pages found in PageIndex."
         system_prompt = f"""
-        You are a Vectorless RAG system. Answer the question using the following ToC-navigated sections.
+        You are a Vectorless RAG system. Answer the question using the following PageIndex retrieved content.
         
         CONTEXT:
         {context}
@@ -140,5 +128,10 @@ class VectorlessRAG(BaseRAG):
             answer=generate(),
             sources=sources,
             retrieved_chunks=retrieved_chunks,
-            metadata={"navigation": selected_titles}
+            metadata={
+                "navigation": navigation_log,
+                "is_vectorless": True,
+                "pages_scanned": len(retrieved_chunks),
+                "using_library": "VectifyAI/PageIndex"
+            }
         )

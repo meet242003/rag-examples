@@ -206,28 +206,32 @@ with col2:
             trace = last_item["trace"]
             
             # Step 0: Engine Specific Trace
-            if trace.metadata.get("is_agentic"):
+            if trace.metadata.get("is_agentic") and trace.metadata.get("agent_trace"):
                 st.markdown("#### 🕵️ Agent Research Steps")
-                st.info(f"Agent took {trace.metadata['steps']} steps to research.")
-                
+                for i, step in enumerate(trace.metadata["agent_trace"]):
+                    with st.expander(f"Step {i+1}: {step['tool']}"):
+                        st.write(f"**Input:** {step['input']}")
+                        st.info(f"**Action Result:** {step['output']}")
+
             if trace.metadata.get("extracted_entities"):
                 st.markdown("#### 🕸️ Graph Entities Found")
-                st.write(f"Entities in Query: **{', '.join(trace.metadata['extracted_entities'])}**")
                 st.write(f"Matched Nodes: **{', '.join(trace.metadata['matched_nodes'])}**")
+                st.caption("Retrieval performed via Knowledge Graph traversal.")
 
             if trace.metadata.get("navigation"):
-                st.markdown("#### 🗺️ ToC Navigation Logic")
-                st.write("The LLM decided to navigate to these specific sections based on the Table of Contents:")
+                st.markdown("#### 🗺️ PageIndex Navigation")
+                st.write("The LLM navigated the PageIndex to find these specific pages:")
                 st.json(trace.metadata["navigation"])
+                st.info(f"Scanning {trace.metadata.get('pages_scanned', 0)} specific pages.")
 
             if trace.metadata.get("tree_levels_retrieved"):
                 st.markdown("#### 🌲 RAPTOR Hierarchical Trace")
                 st.write(f"Tree levels queried: **{trace.metadata['tree_levels_retrieved']}**")
-                st.caption("Level 1 = Abstract Summaries, Level 0 = Granular Details.")
+                st.caption("Level > 0 = Abstract Summaries, Level 0 = Granular Details.")
 
             if trace.metadata.get("multimodal_types"):
-                st.markdown("#### 🖼️ Multimodal Data Sources")
-                st.info(f"Retrieved: {trace.metadata['multimodal_types'].count('visual')} visual components and {trace.metadata['multimodal_types'].count('text')} text chunks.")
+                st.markdown("#### 🖼️ Multimodal Sources")
+                st.info(f"Retrieved {trace.metadata.get('visual_count', 0)} visual elements and {trace.metadata.get('text_count', 0)} text snippets.")
 
             # Step 1: Query Rewriting (if enabled)
             if trace.metadata.get("rewritten_query"):
